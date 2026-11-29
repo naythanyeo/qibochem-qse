@@ -22,7 +22,7 @@ from scipy.sparse import csr_matrix
 
 from qibochem.measurement.expectation import bitmask_expectation
 from qibochem.measurement.grouping import group_bitmask_terms
-from qibochem.measurement.rotation import rotate_basis, build_expectations_cache
+from qibochem.measurement.rotation import rotate_basis, build_expectations_cache, get_parity_matrix
 from qibochem.measurement.utils import (
     collect_global_unique_terms,
     format_output,
@@ -117,7 +117,6 @@ class BaseMeasurementProtocol:
         # self.groups is {group_mask: [term1, term2...]}
         # Parity vectors is for caching each evaluated term in Z basis
         self._parity_vectors = {}
-        self._probability_vector_size = final_state.size
 
 
         """
@@ -161,6 +160,7 @@ class BaseMeasurementProtocol:
             the parity is calcualted by the even or oddness of the number of occupied qubits. 
             """
             exact_probabilities = self._rotate_and_get_probabilities(final_state, group_mask)
+            self._probability_vector_size = exact_probabilities.size
 
             # Sample_probabilities is a subclass defined function that takes samples of exact probabilities 
             # sample_probabilities is of the form {sample_key: sampled_probability}
@@ -462,10 +462,18 @@ class HardwareShotsProtocol(MultiShotProtocol):
                 raise ValueError("HardwareShotsProtocol requires circuit to use density matrix")
 
             noisy_circuit = self.noise_model.apply(circuit)
-            noisy_density_matrix = noisy_circuit.state()
+            # Execute the circuit and get density matrix
+            noisy_density_matrix = noisy_circuit().state()
 
             # Build the cache expectations 
             cache_expectations = build_expectations_cache(noisy_density_matrix)
+
+            # Also build the parity matrix and store as new self attribute
+            self._parity_matrix = get_parity_matrix(circuit.nqubits)
+
+            # Here we return cachce_expectations --> in the evaluate function
+            # this is saved as final_state, that gets passed into 
+            # _rotate_and_get_probabilities 
             return cache_expectations
     
     def _rotate_and_get_probabilities(self, final_state, group_mask):
@@ -474,7 +482,51 @@ class HardwareShotsProtocol(MultiShotProtocol):
         and apply group rotations on it. For statevectors they can be rotated
         using rotate_basis which applies the H and Sdg gates to rotate x and y 
         computational basis into Z 
+
+        Here, the final_state refers to the noisy density matrix obtained above
+        Given a group_mask, we need to get the probability vector. 
+        If there are identity terms, we will treat them as Z (same probability vector) 
         """
-        pass
+        x_mask, y_mask, z_mask = group_mask
+        nqubits = final_state.ndim
+        allowed_indices = []
+
+        # First get the allowed expectations for the commuting group 
+        # We loop through all the masks to check
+        for q in range(nqubits):
+            bit = 1 << (nqubits - 1 - q) # check bit by bit
+
+            if x_mask & bit:
+                allowed_indices.append([0, 1]) # Get I and X
+            elif y_mask & bit:
+                allowed_indices.append([0, 2]) # Get I and Y
+            else:
+                # If qubit is identity, just treat like Z anyways 
+                allowed_indices.append([0, 3]) 
+
+        # Get the expectation values 
+        expectations = final_state[np.ix_(*allowed_indices)].flatten()
+
+        # Reconstruct the probabilities 
+        probabilities = (self._parity_matrix@expectations) / (2**nqubits)
+        # Clip small probabilities within a tolerance to allow for floating point errors
+        if not np.isfinite(probabilities).all() or probabilities.min() < -1e-12:
+            raise ValueError(f"Invalid reconstructed probabilities: min={probabilities.min():.3e}")
+
+        probabilities = np.maximum(probabilities, 0.0)
+        return probabilities
+
+
+class HardwareExactProtocol(HardwareShotsProtocol):
+    """
+    Hardware Exact Protocol to evaluate 
+    """
+
+    def __init__(self, noise_model, largest_first=True):
+        super().__init__(noise_model, sample_sizes=(1,), n_repeats=1, largest_first=largest_first)
+
+    def _sample_probabilities(self, exact_probabilities):
+        return {"exact_noisy": exact_probabilities}
+
 
 

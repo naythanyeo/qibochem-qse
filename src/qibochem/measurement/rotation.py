@@ -221,7 +221,7 @@ def build_expectations_cache(rho):
     Each of the 4 elements are the I, X, Y, Z gates respectively 
     """
     # rho is a 2^n matrix
-    n_qubits = int(np.ln(rho.shape[0]))
+    n_qubits = int(np.log2(rho.shape[0]))
     cache = np.zeros((4,) * n_qubits, dtype=float) # 4 element, n dimensional tensor
 
     # Enumerate all the possible pauli strings with this 
@@ -260,3 +260,62 @@ def _bitmasks2position(bitmasks):
     Useful to index the expectation values from the cache later on 
     """
     pass
+
+
+"""
+After getting the expectation values in cache, we need to reconstruct the 
+actual probabilities. Here we see why the expectation values can be reused
+
+Consider a simple 2 qubit pauli string X0Z1 
+Lets say we calculated the probability vectors 00 01 10 11 in the Z basis
+to be p00, p01, p10, p11
+We know that <X0Z1> would be equal to p00 - p01 - p10 + p11 based on the
+z parity vectors (measuring in Z gives -1 if occupied, 1 if unoccupied)
+This is what we do normally to reconstruct the expectations from samples 
+
+But consider the following expectation values from the same commuting group
+<I0I1> = p00 + p01 + p10 + p11
+<I0Z1> = p00 - p01 + p10 - p11
+<X0I1> = p00 + p01 - p10 - p11
+<X0Z1> = p00 - p01 - p10 + p11
+
+In general, e = Ap, whereby 
+e is a vector corresponding to the expectation values 
+p is a vector corresponding to the probabilities of this commuting group
+A is the Z parity matrix
+
+Notice that since A is symmetric -> A^2 = AA^T
+Also all the parity vectors are orthogonal to each other 
+Hence A^2 = A^T = (Pvec dot Pvec) * I = 2^n * I 
+Hence we get that A^-1 = 1/2^n A 
+To find the probability vectors, we just need to do 
+p = 1/2^n A@e 
+This parity matrix is the same for all the pauli strings
+
+Note that some of the commuting groups terms will have identiy terms 
+Eg if we want to measure the probability vector of X0Y1I2Z3. 
+However, to the probability vectors of those are identical to that of
+X0Y1Z2Z3 for eg. Hence we normalise all of them to "full" pauli strings
+with Z gates. Slightly less efficicient but simplifies calculations a lot. 
+"""
+
+def get_parity_matrix(n_qubits):
+    """
+    For each row in the parity matrix, it represents the coefficients of
+    the probability vectors. Eg row 1 would be the coefficient of I0I1 
+    
+    We start by building parity vectors for every basis state 
+    """
+    n_states = 2 ** n_qubits
+    basis_states = np.arange(n_states)
+    rows = []
+
+    for mask in range(n_states):
+        # The mask in binary form is like 0001 
+        # Here we check if the basis state is occupied by that mask
+        # occupied_counts is a vector of counts 
+        # Same function as the z_parity_vector in the base measurement protocol
+        occupied_counts = np.bitwise_count(basis_states & mask).astype(int)
+        rows.append((-1)**occupied_counts)
+
+    return np.stack(rows)
