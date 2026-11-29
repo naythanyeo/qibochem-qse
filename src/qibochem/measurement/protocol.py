@@ -22,7 +22,9 @@ from scipy.sparse import csr_matrix
 
 from qibochem.measurement.expectation import bitmask_expectation
 from qibochem.measurement.grouping import group_bitmask_terms
-from qibochem.measurement.rotation import rotate_basis, build_expectations_cache, get_parity_matrix
+from qibochem.measurement.rotation import (
+    rotate_basis, build_expectations_cache, expectation_from_density_matrix, get_parity_matrix,
+)
 from qibochem.measurement.utils import (
     collect_global_unique_terms,
     format_output,
@@ -35,11 +37,17 @@ from qibochem.measurement.utils import (
 class StateVectorProtocol:
     """Direct statevector expectation protocol for bitmask observables."""
 
+    def _get_final_state(self, circuit):
+        return get_final_state(circuit)
+
+    def _term_expectation(self, final_state, term):
+        return bitmask_expectation(final_state, term)
+
     def evaluate(self, circuit, observables):
         if observables is None:
             raise ValueError("Specify observables to evaluate.")
 
-        final_state = get_final_state(circuit)
+        final_state = self._get_final_state(circuit)
         observables = normalise_observables(observables)
 
         term_expectations = {}
@@ -49,7 +57,7 @@ class StateVectorProtocol:
             value = observable.constant
             for term, coeff in observable.terms.items():
                 if term not in term_expectations:
-                    term_expectations[term] = bitmask_expectation(final_state, term)
+                    term_expectations[term] = self._term_expectation(final_state, term)
 
                 value += coeff * term_expectations[term]
 
@@ -66,7 +74,7 @@ class StateVectorProtocol:
         if observables is None:
             raise ValueError("Specify observables to evaluate.")
     
-        final_state = get_final_state(circuit)
+        final_state = self._get_final_state(circuit)
         observables = normalise_observables(observables)
     
         full_observables_data = defaultdict(dict)
@@ -75,13 +83,33 @@ class StateVectorProtocol:
             value = observable.constant
             for term, coeff in observable.terms.items():
                 if term not in expectation_cache:
-                    expectation_cache[term] = bitmask_expectation(final_state, term)
+                    expectation_cache[term] = self._term_expectation(final_state, term)
     
                 value += coeff * expectation_cache[term]
     
             full_observables_data["SV"][observable_key] = value
     
         return format_output(full_observables_data), expectation_cache
+
+
+@dataclass
+class HardwareExactProtocol(StateVectorProtocol):
+    """
+    Exact expectations after preparation noise, without shot sampling.
+    Can just direclty build the expectations from the density matrices
+    Do not need to sample any probabilities
+    """
+
+    noise_model: object
+
+    def _get_final_state(self, circuit):
+        if not getattr(circuit, "density_matrix", False):
+            raise ValueError("HardwareExactProtocol requires a density-matrix circuit.")
+        noisy_circuit = self.noise_model.apply(circuit)
+        return noisy_circuit().state()
+
+    def _term_expectation(self, rho, term):
+        return expectation_from_density_matrix(rho, term)
 
 
 @dataclass
@@ -515,18 +543,6 @@ class HardwareShotsProtocol(MultiShotProtocol):
 
         probabilities = np.maximum(probabilities, 0.0)
         return probabilities
-
-
-class HardwareExactProtocol(HardwareShotsProtocol):
-    """
-    Hardware Exact Protocol to evaluate 
-    """
-
-    def __init__(self, noise_model, largest_first=True):
-        super().__init__(noise_model, sample_sizes=(1,), n_repeats=1, largest_first=largest_first)
-
-    def _sample_probabilities(self, exact_probabilities):
-        return {"exact_noisy": exact_probabilities}
 
 
 
