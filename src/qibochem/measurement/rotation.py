@@ -111,3 +111,152 @@ def rotate_basis(final_state, group_term):
     rotated = _apply_sdg_mask(final_state, sdg_mask)
     rotated = _apply_h_mask(rotated, h_mask)
     return rotated
+
+
+"""
+ROTATIONS FOR HARDWARE NOISE SIMULATIONS
+
+Hardware noise creates a mixed state, ie cannot be trivially represented with a
+pure statevector, and requires usage of density matrices. Qibo's hardware noise
+models can be used to get a noisy density matrix. However, we still need to apply
+basis rotations to measure along Z basis. This requires getting the probabilities
+of each commuting group term, so that we can do multinomial sampling, and then
+extract the expectation values from the sampled probabilitiy vectors. 
+
+This can be done trivially by repeated calls of qibo's circuits, to get the rotated
+density matrices, but that is slow. We can also repeated calcualted the matrix form of
+each pauli string and mulitply the noisy density matrix with that pauli rotation matrix.
+
+For eg if we have X0Y1X2Z3, in a 4 qubit systems, 
+Density matrix rho = |psi> <psi| 
+Rotated density matrix rho' = U@rho@U_dag,
+whereby U is the tensor product of H, H@Sdg, H, I
+This rotates the density matrix into the Z computational basis
+The diagonal terms of the matrix U@rho@U_dag gives the probabilities of the rotated group X0Y1X2Z3,
+ie the expectation value is calcualted by measuring Z0Z1Z2Z3 now instead. 
+For another pauli string eg X0Y1I2Z3, we would instead measure Z0Z1I2I3. So the expectation values 
+are being reconstructed based on the z parity matrix, currently defined in base measurement protocol.
+
+But doing it this way is quite slow because with a density matrix, we end up needing to do huge 
+matrix multiplications, and many off diagonal terms are wasted. Instead, a faster way that we can
+build these probabilty vectors is by caching the expectation values of every pauli string, and 
+reconstructing the probability vectors from there. Basically doing the reverse construction from 
+before, from expectation values to probabilities. Eg consider a 2 qubit system, if we have the 
+expectation values of I0I1, X0I1, I0X1, X0X1, then we can reconstruct the probabilities of the 
+state measured along X0X1, by reversing the Z parity matrix. This is advantageous because the 
+expectation value of the density matrix can be calcualted pretty quickly and then reused across
+all of the different commuting groups. 
+
+First step, we a way to build the expectation values of individual pauli strings. 
+Note that if we want to find <P>, we can just take the trace of rho@P, whereby P is a
+pauli string and rho is the density matrix. This is fast because of the matrix idenity 
+trace(A@B) = sum (Aij*Bji), ie we take the element wise multiplication of A and its transpose,
+and then sum all the terms, and that gives the trace of the original A multiplied by B. 
+We further note that the pauli string matrix, eg X0Y1X2Z3, is a 2^n by 2^n sparse matrix. 
+** Here we are measuring the expectaiton values of individual gates so we just apply
+them directly to the statevector, compared to before where we were rotating the statevectors into
+the Z computational basis so that we can simulate the statistical sampling.
+
+We can calculate this by doing a tensor product with np.kron, but that is very inefficient. 
+Instead we consider the individual operations that each Pauli term does. This is the same logic that
+we applied to calcualte the statevector expectations, but a table to summarise: 
+
+Original |0>    |1>
+I:       |0>    |1>
+X:       |1>    |0> (Bit flip)
+Y:      i|1>  -i|0> (Bit flip)
+Z:       |0>   -|1> 
+
+By considering bit flips (X and Y) gates, we can get the positions of the non zero element
+The parity of Y and Z gates then give the respective coefficient involved. 
+
+Eg the pauli string X0Y1X2Z3 acting on |0001> will flip it to -i|1111> 
+via 3 bit flips and i * -1 = i 
+
+As such, we are able to work out all the non zero elements this way. Since we are interested in the
+element wise sum, this is all we need to calculate the expectation value.
+"""
+
+def expectation_from_density_matrix(rho, bitmasks):
+    """
+    This first function will first take in the density matrix and a pauli string, and evaluate the
+    expectation value by taking the element wise sum with the P^T. 
+    Pauli string input is a bitmask, 3 terms (xmask, ymask, zmask)
+
+    Here we do not actually construct the full density matrix, we just work out what terms must be 
+    non zero. 
+    Consider that the transformation will be 
+    (new statevector) = (P matrix)@(old statevector)
+
+    Every term in the old statevector, gives the column index of P, while the resulting bit after
+    applying the pauli string gives the row vectors 
+    """
+    # This is the old statevector, 
+    # We use this as the starting block to work out the non zero terms of P
+    # These are effectively our column indices of P 
+    basis_states = np.arange(rho.shape[0])
+
+    x_mask, y_mask, z_mask = bitmasks
+    flip_mask = x_mask | y_mask # Any x and y gates will result in bit flip 
+    flipped_states = basis_states ^ flip_mask # This is effectively our row indices now
+
+    # We now need to calculate the phase flips to get the terms of the matrix
+    z_sign = (-1) ** np.bitwise_count(basis_states & z_mask).astype(int)
+    y_sign = (-1) ** np.bitwise_count(basis_states & y_mask).astype(int)
+    y_phase = (-1j) ** y_mask.bit_count()
+    p_coeffs = z_sign*y_sign*y_phase
+
+    # Now we do an element wise sum with the density matrix 
+    # Since we want P^T, then basis_states is now our row indices while
+    # flipped_states are our column indices. 
+    # Use the fact that P is hermitian, so Pij = Pji_dag 
+    expectation = np.sum(rho[basis_states, flipped_states] * p_coeffs.conj())
+
+    return expectation.real
+
+def build_expectations_cache(rho):
+    """
+    We need a function to build the full caches from the density matrix. 
+    We store these in a n dimensional tensor, each dim having 4 elements, representing one qubit each
+    Each of the 4 elements are the I, X, Y, Z gates respectively 
+    """
+    # rho is a 2^n matrix
+    n_qubits = int(np.ln(rho.shape[0]))
+    cache = np.zeros((4,) * n_qubits, dtype=float) # 4 element, n dimensional tensor
+
+    # Enumerate all the possible pauli strings with this 
+    for position in np.ndindex(cache.shape):
+        # positions here is a tuple eg (1, 2, 0, 3) represents X0, Y1, I2, Z3
+        # First convert into the bitmasks 
+        bitmasks = _position2bitmasks(position)
+        cache[position] = expectation_from_density_matrix(rho, bitmasks)
+
+    return cache
+
+def _position2bitmasks(position):
+    """
+    Helper function to convert position into bitmasks 
+    """
+    nqubits = len(position)
+    x_mask = y_mask = z_mask = 0
+
+    for q, pauli in enumerate(position):
+        # Count the left most qubit as qubit 0 
+        # q represents the qubit, pauli is the XYZ (I is 0 an ignored)
+        bit = 1 << (nqubits - 1 - q)
+        if pauli == 1:
+            x_mask |= bit
+        elif pauli == 2:
+            y_mask |= bit
+        elif pauli == 3:
+            z_mask |= bit
+
+    return (x_mask, y_mask, z_mask)
+
+
+def _bitmasks2position(bitmasks):
+    """
+    Helper function to convert bitmasks into positions 
+    Useful to index the expectation values from the cache later on 
+    """
+    pass

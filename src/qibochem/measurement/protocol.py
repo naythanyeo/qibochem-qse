@@ -22,7 +22,7 @@ from scipy.sparse import csr_matrix
 
 from qibochem.measurement.expectation import bitmask_expectation
 from qibochem.measurement.grouping import group_bitmask_terms
-from qibochem.measurement.rotation import rotate_basis
+from qibochem.measurement.rotation import rotate_basis, build_expectations_cache
 from qibochem.measurement.utils import (
     collect_global_unique_terms,
     format_output,
@@ -96,10 +96,9 @@ class BaseMeasurementProtocol:
     probabilities vector, and outputs a dictionary of {sample_key: sampled_probability}
 
     This base protocol is also made to subclass to simulate hardware noise. Hardware noise requires mixed states, 
-    which requires averaging of probabilities. This is done by using a circuit with density matrix=True. The 
-    rotations are done by qibo's circuit, by re building and rotating the circuit with qibo gates, as opposed
-    to rotating the statevector with bitmasks. This preserves off diagonal amplitues within the mixed state, though
-    it will be slower. 
+    which requires averaging of probabilities. This is done by using a circuit with density matrix=True. 
+    The details of rotations for density matrices are documented under rotation.py. It avoids the use of 
+    repeated qibo circuit re runs and rotates them with matrix operations. 
     """
 
     largest_first: bool = True
@@ -156,7 +155,10 @@ class BaseMeasurementProtocol:
             """
             Each group mask is one commuting group 
             For noiseless hardware simulations, we take in the final statevector and rotate it with bitmasks
-            Then the final amplitudes are 
+            The expectation values of each pauli string is calculated using that rotated statevector and a 
+            z parity matrix. Since Z eigenvalues are 1 and -1, we just need to count the rotated qubits occupation,
+            if it is unoccupied, then multiply measured expecation by 1, if not -1. So at the end,
+            the parity is calcualted by the even or oddness of the number of occupied qubits. 
             """
             exact_probabilities = self._rotate_and_get_probabilities(final_state, group_mask)
 
@@ -416,36 +418,18 @@ class BootstrapMeasurementProtocol(BaseMeasurementProtocol):
         return sampled_probabilities
 
 
-"""
-TBC FOR FUTURE IMPLEMENTATION
-
-1) RAW SHOT MEASUREMENTS
-It can be useful to implement a raw measurement protocol for hardware simulation 
-The current shot sampling protocols only use numpy multinomial to sample, rather than
-using qibo's backend. This sampling method is mathematically equivalent to using the
-backend. The backend first samples all of the individual frequencies across all the
-samples, then collates them. This is useful if you are interested in the exact sample
-counts, maybe for simulating hardware noise or filtering certain kinds of shots. 
-However, it is also quite inefficient and scales badly for larger shot counts because
-eg 1 million different samples must be created which is RAM and time consuming. 
-Using multinomial is the default mode above, way faster because it just directly 
-samples the probability rather than generate individual shot counts. For all intents
-and purposes, doing so is much more efficient and equivalent to using the backend. 
-
-For RawShotCount measurement protocol, probably use in tandem with hardware noise
-simulators. Will need to import and define backend from qibo because its currently 
-not imported yet. 
-
-Sample code with backend
-frequencies = self.backend.sample_frequencies(exact_probabilities, n_shots)
-probability_vector = np.zeros_like(exact_probabilities)
-for basis_index, count in frequencies.items():
-    probability_vector[int(basis_index)] = count / n_shots
-"""
-
 class HardwareShotsProtocol(MultiShotProtocol):
     """
-    Measurement protocol that uses Multishot Protocol subclass 
+    Measurement protocol that uses Multishot Protocol subclass, modified to allow the simulation of hardware noise
+    
+    The key difference with this protocol is that it uses density matrices to represent the statevector, 
+    and is needed because the state is no longer pure. When hardware noise is added, the probabilities are added 
+    and averaged rather than the amplitudes. Physically, these differ from a superposition because the probabilities 
+    of the states are not interacting with subsequent operations. 
+
+    To obtain the probability vectors, we perform rotations on the density matrices by using cached
+    pauli expectation values. The rationale and calcualtions for these are documented more under
+    rotations.py
     """
     def  __init__(
         self,
@@ -479,7 +463,10 @@ class HardwareShotsProtocol(MultiShotProtocol):
 
             noisy_circuit = self.noise_model.apply(circuit)
             noisy_density_matrix = noisy_circuit.state()
-            return noisy_density_matrix
+
+            # Build the cache expectations 
+            cache_expectations = build_expectations_cache(noisy_density_matrix)
+            return cache_expectations
     
     def _rotate_and_get_probabilities(self, final_state, group_mask):
         """
