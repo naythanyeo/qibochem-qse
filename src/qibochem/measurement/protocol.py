@@ -94,6 +94,12 @@ class BaseMeasurementProtocol:
     
     The only key function sample_probabilities defined at the subclass level reads in the exact
     probabilities vector, and outputs a dictionary of {sample_key: sampled_probability}
+
+    This base protocol is also made to subclass to simulate hardware noise. Hardware noise requires mixed states, 
+    which requires averaging of probabilities. This is done by using a circuit with density matrix=True. The 
+    rotations are done by qibo's circuit, by re building and rotating the circuit with qibo gates, as opposed
+    to rotating the statevector with bitmasks. This preserves off diagonal amplitues within the mixed state, though
+    it will be slower. 
     """
 
     largest_first: bool = True
@@ -102,7 +108,9 @@ class BaseMeasurementProtocol:
         if observables is None:
             raise ValueError("Specify observables to evaluate.")
 
-        final_state = get_final_state(circuit)
+        # First get the final state for the circuit, typically this is just the statevector
+        # For hardware noise simulations, this returns the density matrix
+        final_state = self._get_final_state(circuit)
         observables = normalise_observables(observables)
         # Get unique terms from all global observables 
         global_unique_terms = collect_global_unique_terms(observables)
@@ -145,9 +153,12 @@ class BaseMeasurementProtocol:
         # Build dense matrix term expectations x samples
         term_expectations = np.zeros((len(global_unique_terms), self.n_samples))
         for group_mask, terms in self.groups.items():
-            rotated_state = rotate_basis(final_state, group_mask)
-            exact_probabilities = np.abs(rotated_state) ** 2
-            exact_probabilities = exact_probabilities / np.sum(exact_probabilities)
+            """
+            Each group mask is one commuting group 
+            For noiseless hardware simulations, we take in the final statevector and rotate it with bitmasks
+            Then the final amplitudes are 
+            """
+            exact_probabilities = self._rotate_and_get_probabilities(final_state, group_mask)
 
             # Sample_probabilities is a subclass defined function that takes samples of exact probabilities 
             # sample_probabilities is of the form {sample_key: sampled_probability}
@@ -190,6 +201,27 @@ class BaseMeasurementProtocol:
                     sampled_expectations_matrix[(observable_index, sample_index)]
                 )
         return sample_observable_expectation
+
+    def _get_final_state(self, circuit):
+        """
+        For ordinary simulations without hardware noise, this just returns the original circuit 
+        Makes this a class function required for hardware noise simulations, that require 
+        use of density matrix 
+        """
+        return get_final_state(circuit)
+
+    def _rotate_and_get_probabilities(self, final_state, group_mask):
+        """
+        For ordinary simualtions without hardware noise, this takes in the final
+        state and rotates it with the group mask. Then it squares the amplitudes
+        and normalises them to get exact probabilities. 
+        For Hardware noise simulations, treatment with the density matrix
+        is defined in the subclass
+        """
+        rotated_state = rotate_basis(final_state, group_mask)
+        exact_probabilities = np.abs(rotated_state) ** 2
+        exact_probabilities = exact_probabilities / np.sum(exact_probabilities)
+        return exact_probabilities
 
     def _probabilities2term_expectation(self, probability_vector, term):
         """Convert one sampled probability vector into one Pauli expectation."""
@@ -409,9 +441,53 @@ frequencies = self.backend.sample_frequencies(exact_probabilities, n_shots)
 probability_vector = np.zeros_like(exact_probabilities)
 for basis_index, count in frequencies.items():
     probability_vector[int(basis_index)] = count / n_shots
-
-2) ADAPTIVE SHOT STRATEGIES
-Currently adaptive per-group shots are not supported. If this is needed later, it should
-be implemented as a separate protocol class instead of leaving stale hooks in the default
-sampled protocols.
 """
+
+class HardwareShotsProtocol(MultiShotProtocol):
+    """
+    Measurement protocol that uses Multishot Protocol subclass 
+    """
+    def  __init__(
+        self,
+        noise_model, # Expects qibo noise model object
+        sample_sizes=(1000, 10000, 20000, 50000, 100000),
+        n_repeats=10,
+        largest_first=True,
+    ):
+        super().__init__(
+            largest_first=largest_first,
+        )
+        
+        if not sample_sizes:
+            raise ValueError("sample_sizes cannot be empty.")
+        if not all(isinstance(sample_size, int) and sample_size > 0 for sample_size in sample_sizes):
+            raise ValueError("sample_sizes must contain positive integers.")
+        if not isinstance(n_repeats, int) or n_repeats <= 0:
+            raise ValueError("n_repeats must be a positive integer.")
+
+        self.noise_model = noise_model
+        self.sample_sizes = tuple(sample_sizes)
+        self.n_repeats = n_repeats
+        self.n_samples = n_repeats * len(sample_sizes)
+
+    def _get_final_state(self, circuit):
+            """
+            The final state is now obtained with density matrix
+            """
+            if not circuit.density_matrix:
+                raise ValueError("HardwareShotsProtocol requires circuit to use density matrix")
+
+            noisy_circuit = self.noise_model.apply(circuit)
+            noisy_density_matrix = noisy_circuit.state()
+            return noisy_density_matrix
+    
+    def _rotate_and_get_probabilities(self, final_state, group_mask):
+        """
+        This function basically needs to take in the final state (density matrix)
+        and apply group rotations on it. For statevectors they can be rotated
+        using rotate_basis which applies the H and Sdg gates to rotate x and y 
+        computational basis into Z 
+        """
+        pass
+
+
