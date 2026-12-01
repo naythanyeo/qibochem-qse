@@ -175,7 +175,7 @@ class BaseMeasurementProtocol:
         constant_terms = np.asarray(constant_terms)[:, None] # Make it shape (n_obs, 1)
         coeff_sparse_matrix = csr_matrix((data, (rows, cols)),
                                          shape = (len(observables), len(global_unique_terms)))
-            
+        del rows, cols, data # Save ram
         # Build dense matrix term expectations x samples
         term_expectations = np.zeros((len(global_unique_terms), self.n_samples))
         for group_mask, terms in self.groups.items():
@@ -196,7 +196,7 @@ class BaseMeasurementProtocol:
             sample_keys = list(sampled_probabilities.keys())
             # Flatten the sample probability vectors into a matrix
             sample_matrix = np.array([sampled_probabilities[key] for key in sample_keys])
-
+            del sampled_probabilities, exact_probabilities
             """
             These are group terms, we need to map them to the overall term_expectation index
             with the same term_index dictionary we used in constructing the sparse matrix
@@ -220,7 +220,7 @@ class BaseMeasurementProtocol:
 
             # Append the group terms to the matrix to the correct rows
             term_expectations[term_rows, :] = z_parity_matrix @ sample_matrix.T
-
+            del z_parity_matrix, sample_matrix
         # Reconstruct final output
         sample_observable_expectation = defaultdict(dict)
         
@@ -277,7 +277,7 @@ class BaseMeasurementProtocol:
         """
         if measured_mask not in self._parity_vectors:
             basis_states = np.arange(self._probability_vector_size)
-            occupied_counts = np.bitwise_count(basis_states & measured_mask).astype(int)
+            occupied_counts = np.bitwise_count(basis_states & measured_mask).astype(np.int8)
             self._parity_vectors[measured_mask] = (-1) ** occupied_counts
 
         return self._parity_vectors[measured_mask]
