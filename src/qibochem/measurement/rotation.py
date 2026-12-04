@@ -19,6 +19,7 @@ Output: Vector with rotated coefficient amplitudes
 """
 
 import numpy as np
+from tqdm.auto import tqdm
 
 
 def _iter_mask_bits(mask):
@@ -214,7 +215,7 @@ def expectation_from_density_matrix(rho, bitmasks):
 
     return expectation.real
 
-def build_expectations_cache(rho):
+def build_expectations_cache(rho, *, progress=False):
     """
     We need a function to build the full caches from the density matrix. 
     We store these in a n dimensional tensor, each dim having 4 elements, representing one qubit each
@@ -225,7 +226,8 @@ def build_expectations_cache(rho):
     cache = np.zeros((4,) * n_qubits, dtype=float) # 4 element, n dimensional tensor
 
     # Enumerate all the possible pauli strings with this 
-    for position in np.ndindex(cache.shape):
+    for position in tqdm(np.ndindex(cache.shape), total=cache.size, unit="strings",
+                         desc="Pauli expectations", disable=not progress):
         # positions here is a tuple eg (1, 2, 0, 3) represents X0, Y1, I2, Z3
         # First convert into the bitmasks 
         bitmasks = _position2bitmasks(position)
@@ -254,12 +256,24 @@ def _position2bitmasks(position):
     return (x_mask, y_mask, z_mask)
 
 
-def _bitmasks2position(bitmasks):
+def _bitmasks2position(bitmasks, nqubits):
     """
-    Helper function to convert bitmasks into positions 
-    Useful to index the expectation values from the cache later on 
+    Helper function to covert bitmakss into the I/X/Y/Z tensor index
+    Requires nqubits as inputs because leading terms might be identity and do not appear in xyz bitmasks
     """
-    pass
+    x_mask, y_mask, z_mask = bitmasks
+    position = []
+    for shift in reversed(range(nqubits)):
+        bit = 1 << shift
+        if x_mask & bit:
+            position.append(1)
+        elif y_mask & bit:
+            position.append(2)
+        elif z_mask & bit:
+            position.append(3)
+        else:
+            position.append(0)
+    return tuple(position)
 
 
 """

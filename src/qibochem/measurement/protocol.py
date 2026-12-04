@@ -23,6 +23,7 @@ from scipy.sparse import csr_matrix
 from qibochem.measurement.expectation import bitmask_expectation
 from qibochem.measurement.grouping import group_bitmask_terms
 from qibochem.measurement.rotation import (
+    _bitmasks2position,
     rotate_basis, build_expectations_cache, expectation_from_density_matrix, get_parity_matrix,
 )
 from qibochem.measurement.utils import (
@@ -95,21 +96,34 @@ class StateVectorProtocol:
 @dataclass
 class HardwareExactProtocol(StateVectorProtocol):
     """
-    Exact expectations after preparation noise, without shot sampling.
-    Can just direclty build the expectations from the density matrices
-    Do not need to sample any probabilities
+    Evaluate exact noisy expectations directly, or read them from a cached tensor
+    The cached tensor contains the expectation values for all possible pauli strings
+    If the expectation tensor is parsed, then final_state is a tensor not density matrix
     """
 
     noise_model: object
+    expectation_tensor: np.ndarray | None = None
 
     def _get_final_state(self, circuit):
+        # First check that circuit uses density matrix 
         if not getattr(circuit, "density_matrix", False):
             raise ValueError("HardwareExactProtocol requires a density-matrix circuit.")
+        if self.expectation_tensor is not None:
+            # Check the Tensor shape if provided
+            if self.expectation_tensor.shape != (4,) * circuit.nqubits:
+                raise ValueError(f"Expected a Pauli expectation tensor of shape {(4,) * circuit.nqubits}," +
+                                 f"got {self.expectation_tensor.shape}")
+            # Final state is the cached tensor if provided 
+            return self.expectation_tensor
         noisy_circuit = self.noise_model.apply(circuit)
         return noisy_circuit().state()
 
-    def _term_expectation(self, rho, term):
-        return expectation_from_density_matrix(rho, term)
+    def _term_expectation(self, final_state, term):
+        # If the expectation tensor is provided, get the expectation by indexing the tensor
+        if self.expectation_tensor is not None:
+            return final_state[_bitmasks2position(term, final_state.ndim)]
+        # Without cache, the expectation will be evaluated directly from density matrix
+        return expectation_from_density_matrix(final_state, term)
 
 
 @dataclass
@@ -465,6 +479,7 @@ class HardwareShotsProtocol(MultiShotProtocol):
         sample_sizes=(1000, 10000, 20000, 50000, 100000),
         n_repeats=10,
         largest_first=True,
+        *, expectation_tensor=None,
     ):
         super().__init__(
             largest_first=largest_first,
@@ -478,31 +493,34 @@ class HardwareShotsProtocol(MultiShotProtocol):
             raise ValueError("n_repeats must be a positive integer.")
 
         self.noise_model = noise_model
+        self.expectation_tensor = expectation_tensor
         self.sample_sizes = tuple(sample_sizes)
         self.n_repeats = n_repeats
         self.n_samples = n_repeats * len(sample_sizes)
 
     def _get_final_state(self, circuit):
-            """
-            The final state is now obtained with density matrix
-            """
-            if not circuit.density_matrix:
-                raise ValueError("HardwareShotsProtocol requires circuit to use density matrix")
+        """
+        For hardware shot protocol, first prepare the tensor. If it is already provided, then use the cache
+        Return this tensor as the final state in the protocol
+        Also prepare the Z parity matrix and store as self attribute. 
+        """
+        # Check that density matrix is enabled
+        if not circuit.density_matrix:
+            raise ValueError("HardwareShotsProtocol requires circuit to use density matrix")
+        tensor = self.expectation_tensor
 
-            noisy_circuit = self.noise_model.apply(circuit)
-            # Execute the circuit and get density matrix
-            noisy_density_matrix = noisy_circuit().state()
+        # If no cache is provided, get noisy density matrix, then build expectation tensor
+        if tensor is None:
+            rho = self.noise_model.apply(circuit)().state()
+            tensor = build_expectations_cache(rho)
+        # If expectation tensor cache is provided, validate shape 
+        elif self.expectation_tensor.shape != (4,) * circuit.nqubits:
+            raise ValueError(f"Expected a Pauli expectation tensor of shape {(4,) * circuit.nqubits}," +
+                             f"got {self.expectation_tensor.shape}")
 
-            # Build the cache expectations 
-            cache_expectations = build_expectations_cache(noisy_density_matrix)
-
-            # Also build the parity matrix and store as new self attribute
-            self._parity_matrix = get_parity_matrix(circuit.nqubits)
-
-            # Here we return cachce_expectations --> in the evaluate function
-            # this is saved as final_state, that gets passed into 
-            # _rotate_and_get_probabilities 
-            return cache_expectations
+        # Calculate the parity matrix 
+        self._parity_matrix = get_parity_matrix(circuit.nqubits)
+        return tensor
     
     def _rotate_and_get_probabilities(self, final_state, group_mask):
         """
