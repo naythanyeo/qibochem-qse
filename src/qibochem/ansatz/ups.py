@@ -30,7 +30,9 @@ class UPSAnsatz(UCCAnsatz):
     oo_layers: str | int = 0
     mo_perm: list | None = None
     init_ham: bool = False # True if using sparse Hamiltonian matrix, False if using the Pauli string observables or for softwarewales output
+    init_observables: bool = True # False if just calculating overlap
     init_rdm: bool = True
+    init_matrices: bool = True
 
     def __post_init__(self):
         self.n_spat = self.mol.norb
@@ -54,23 +56,24 @@ class UPSAnsatz(UCCAnsatz):
                 self._initialise_projection_mat()
                 self.hf_ref = self.proj_mat.T @ self.hf_ref
 
-            self._generate_operator_matrix()
+            if self.init_matrices:
+                self._generate_operator_matrix()
 
             self._initialise_mo_perm()
             
-            if self.init_ham:
+            if self.init_ham and self.init_matrices:
                 self._initialise_hamiltonian()
-            else:
+            elif self.init_matrices and self.init_observables:
                 self._initialise_ham_observables()
 
             self.theta_vector = np.array([self.initial_params[name] for name in self.param_names])
 
-            if self.init_ham:
+            if self.init_ham and self.init_matrices:
                 self._update_mat_mul(self.theta_vector)
-            else:
+            elif self.init_matrices:
                 self._update_observables(self.theta_vector)
 
-            if self.init_rdm:
+            if self.init_rdm and self.init_matrices:
                 self._initialise_rdm_ops()
 
 
@@ -238,9 +241,10 @@ class UPSAnsatz(UCCAnsatz):
             grad_wfn = expm_multiply(self.operator_mat_dict[name[1:4]] * theta_vector[idx], grad_wfn)
             grad_wfn[:,idx] = self.operator_mat_dict[name[1:4]] @ grad_wfn[:,idx]
             self.wfn = expm_multiply(self.operator_mat_dict[name[1:4]] * theta_vector[idx], self.wfn)
-        h_wfn = self._apply_ham_observables(self.wfn)
-        self.gradient = 2 * np.real(np.conj(grad_wfn).T @ h_wfn)
-        self.energy = np.real(np.conj(self.wfn).T @ h_wfn)
+        if self.init_observables:
+            h_wfn = self._apply_ham_observables(self.wfn)
+            self.gradient = 2 * np.real(np.conj(grad_wfn).T @ h_wfn)
+            self.energy = np.real(np.conj(self.wfn).T @ h_wfn)
 
 
     @property
@@ -714,7 +718,7 @@ class Ansatz_tUPS(UPSAnsatz):
                 # spin adapted singles set 1
                 param_excitations[f'{l+1}s{p//2}{q//2}-1'] = [(1.0,((q,),(p,))),(1.0,((q+1,),(p+1,)))]
                 # paired doubles
-                param_excitations[f'{l+1}d{p//2}{q//2}-2'] = [(1.0,((q,q+1),(p,p+1)))] # -1?
+                param_excitations[f'{l+1}d{p//2}{q//2}-2'] = [(-1.0,((q,q+1),(p,p+1)))] # -1?
                 # spin adapted singles set 2
                 param_excitations[f'{l+1}s{p//2}{q//2}-3'] = [(1.0,((q,),(p,))),(1.0,((q+1,),(p+1,)))]
             # defining k_21, k_43, k_65, ... k_pq. where q is odd 
@@ -724,7 +728,7 @@ class Ansatz_tUPS(UPSAnsatz):
                 # spin adapted singles set 1
                 param_excitations[f'{l+1}s{p//2}{q//2}-1'] = [(1.0,((q,),(p,))),(1.0,((q+1,),(p+1,)))]
                 # paired doubles
-                param_excitations[f'{l+1}d{p//2}{q//2}-2'] = [(1.0,((q,q+1),(p,p+1)))] # -1?
+                param_excitations[f'{l+1}d{p//2}{q//2}-2'] = [(-1.0,((q,q+1),(p,p+1)))] # -1?
                 # spin adapted singles set 2
                 param_excitations[f'{l+1}s{p//2}{q//2}-3'] = [(1.0,((q,),(p,))),(1.0,((q+1,),(p+1,)))]
 

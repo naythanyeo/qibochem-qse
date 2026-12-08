@@ -32,10 +32,18 @@ def gen_hamiltonian(obj, path=Path.cwd()):
 
     rows, columns = blocked_h_mat.nonzero()
     values = np.asarray(blocked_h_mat[rows, columns]).ravel().real
+    # reverse bit order to convert big to little endian for softwarewales input
+    def reverse_bits(index):
+        bits = format(int(index), f"0{obj.n_active_spin}b")
+        return int(bits[::-1], 2)
+
+    rows = np.array([reverse_bits(i) for i in rows], dtype=np.int64)
+    columns = np.array([reverse_bits(i) for i in columns], dtype=np.int64)
 
     np.savetxt(hamiltonian_file_path, values, fmt="%.20f")
 
     np.savetxt(index_file_path, np.column_stack((rows + 1, columns + 1)), fmt="%d")
+
 
 def _get_block_projection_matrix(obj):
     '''initialise projection matrix for reducing dimension from Fock space 
