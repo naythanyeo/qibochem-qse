@@ -144,6 +144,7 @@ class BaseMeasurementProtocol:
     """
 
     largest_first: bool = True
+    low_ram: bool = False 
 
     def evaluate(self, circuit, observables):
         if observables is None:
@@ -159,38 +160,11 @@ class BaseMeasurementProtocol:
         # self.groups is {group_mask: [term1, term2...]}
         # Parity vectors is for caching each evaluated term in Z basis
         self._parity_vectors = {}
-
-
-        """
-        Build a sparse coefficient matrix here to speed up the calculations later 
-        C[observables, terms]
-        Later on build a dense term matrix t[terms, samples] 
-        Can do 1 matrix multiplication for C@t with numpy for more efficient calculations
-
-        Sparse matrix will have row index is observable_index, column index as term_index
-        term_index is a global mapping for every term
-
-        constant_terms has shape len(observables), 1
-        """
-        rows, cols, data = [], [], []
-        constant_terms = []
+        # Get term index based on global unique terms 
         term_index = {term: index for index, term in enumerate(global_unique_terms)}
 
-        observable_keys = list(observables.keys())
-        for observable_index, observable_key in enumerate(observable_keys):
-            for term, coeff in observables[observable_key].terms.items():
-                if term == (0, 0, 0):
-                    continue
-                rows.append(observable_index)
-                cols.append(term_index[term])
-                data.append(coeff)
-            # Add constant terms to list
-            constant_terms.append(observables[observable_key].constant)
-        constant_terms = np.asarray(constant_terms)[:, None] # Make it shape (n_obs, 1)
-        coeff_sparse_matrix = csr_matrix((data, (rows, cols)),
-                                         shape = (len(observables), len(global_unique_terms)))
-        del rows, cols, data # Save ram
-        # Build dense matrix term expectations x samples
+        # First build a dense term expectations matrix, containing all the expectations of 
+        # every global commuting group across n_samples 
         term_expectations = np.zeros((len(global_unique_terms), self.n_samples))
         for group_mask, terms in self.groups.items():
             """
@@ -235,9 +209,88 @@ class BaseMeasurementProtocol:
             # Append the group terms to the matrix to the correct rows
             term_expectations[term_rows, :] = z_parity_matrix @ sample_matrix.T
             del z_parity_matrix, sample_matrix
+
+        """
+        Two modes to return the expectation values, either by building a CSR matrix and using
+        1x matrix multiplication to get all expectations, or summing them one by one 
+        Generally CSR avoids python loops and will be faster but likely will cost more RAM
+        """
+        if self.low_ram == True:
+            return self._reconstruct_expectations_low_ram(
+                observables,
+                term_index,
+                global_unique_terms,
+                term_expectations,
+                sample_keys
+            )
+
+        else:
+            return self._reconstruct_expectations_csr(
+                observables, 
+                term_index, 
+                global_unique_terms, 
+                term_expectations,
+                sample_keys
+            )        
+
+    def _reconstruct_expectations_low_ram(
+            self,
+            observables,
+            term_index, 
+            global_unique_terms, 
+            term_expectations,
+            sample_keys
+        ):
+        """"
+        Instead of using a CSR matrix, build the observables one by one
+        Probably slower but would likely have less peak memory 
+
+        1) Loop through all the observables 
+        2) For every observable, get all the pauli terms cached expectations 
+        3) Sum the expectations and 
+        """
+        pass
+
+    def _reconstruct_expectations_csr(
+            self, 
+            observables, 
+            term_index, 
+            global_unique_terms, 
+            term_expectations,
+            sample_keys
+        ):
+        """
+        Build a sparse coefficient matrix here to speed up the calculations later 
+        C[observables, terms]
+        Later on build a dense term matrix t[terms, samples] 
+        Can do 1 matrix multiplication for C@t with numpy for more efficient calculations
+        
+        Sparse matrix will have row index is observable_index, column index as term_index
+        term_index is a global mapping for every term
+        
+        constant_terms has shape len(observables), 1
+        """
+        rows, cols, data = [], [], []
+        constant_terms = []
+        
+        observable_keys = list(observables.keys())
+        for observable_index, observable_key in enumerate(observable_keys):
+            for term, coeff in observables[observable_key].terms.items():
+                if term == (0, 0, 0):
+                    continue
+                rows.append(observable_index)
+                cols.append(term_index[term])
+                data.append(coeff)
+            # Add constant terms to list
+            constant_terms.append(observables[observable_key].constant)
+        constant_terms = np.asarray(constant_terms)[:, None] # Make it shape (n_obs, 1)
+        coeff_sparse_matrix = csr_matrix((data, (rows, cols)),
+                                            shape = (len(observables), len(global_unique_terms)))
+        del rows, cols, data # Save ram
+
         # Reconstruct final output
         sample_observable_expectation = defaultdict(dict)
-        
+                
         sampled_expectations_matrix = constant_terms + coeff_sparse_matrix @ term_expectations
         for sample_index, sample_key in enumerate(sample_keys):
             for observable_index, observable_key in enumerate(observable_keys):
