@@ -162,10 +162,11 @@ class BaseMeasurementProtocol:
         self._parity_vectors = {}
         # Get term index based on global unique terms 
         term_index = {term: index for index, term in enumerate(global_unique_terms)}
+        del global_unique_terms
 
         # First build a dense term expectations matrix, containing all the expectations of 
         # every global commuting group across n_samples 
-        term_expectations = np.zeros((len(global_unique_terms), self.n_samples))
+        term_expectations = np.zeros((len(term_index), self.n_samples))
         for group_mask, terms in self.groups.items():
             """
             Each group mask is one commuting group 
@@ -210,6 +211,9 @@ class BaseMeasurementProtocol:
             term_expectations[term_rows, :] = z_parity_matrix @ sample_matrix.T
             del z_parity_matrix, sample_matrix
 
+        # Clear parity vectors to save RAM 
+        self._parity_vectors.clear()
+
         """
         Two modes to return the expectation values, either by building a CSR matrix and using
         1x matrix multiplication to get all expectations, or summing them one by one 
@@ -219,7 +223,6 @@ class BaseMeasurementProtocol:
             return self._reconstruct_expectations_low_ram(
                 observables,
                 term_index,
-                global_unique_terms,
                 term_expectations,
                 sample_keys
             )
@@ -228,7 +231,6 @@ class BaseMeasurementProtocol:
             return self._reconstruct_expectations_csr(
                 observables, 
                 term_index, 
-                global_unique_terms, 
                 term_expectations,
                 sample_keys
             )        
@@ -237,7 +239,6 @@ class BaseMeasurementProtocol:
             self,
             observables,
             term_index, 
-            global_unique_terms, 
             term_expectations,
             sample_keys
         ):
@@ -247,15 +248,39 @@ class BaseMeasurementProtocol:
 
         1) Loop through all the observables 
         2) For every observable, get all the pauli terms cached expectations 
-        3) Sum the expectations and 
+        3) Sum the expectations 
         """
-        pass
+        # Start building the sample expectation values 
+        sample_observable_expectation = defaultdict(dict)
+
+        # Now iterate through all the observables Hij Sij one by one
+        for observable_key, observable in observables.items():
+            # First we create a vector to store the results 
+            # Vector because of multiple samples, len of total samples
+            observable_expectations = np.full(
+                len(sample_keys),
+                observable.constant, # Fill in with all the constant terms
+                dtype=complex # Preserve imaginary constants 
+            )
+
+            for term, coeff in observable.terms.items():
+                # Skip any 0 terms 
+                if term == (0, 0, 0):
+                    continue
+                # term_expectations should contain the expectations from each sample
+                observable_expectations += coeff * term_expectations[term_index[term]]
+
+            # Loop through sample keys and the observable expectations 
+            for sample_key, expectation in zip(sample_keys, observable_expectations):
+                sample_observable_expectation[sample_key][observable_key] = expectation
+
+        return sample_observable_expectation
+
 
     def _reconstruct_expectations_csr(
             self, 
             observables, 
             term_index, 
-            global_unique_terms, 
             term_expectations,
             sample_keys
         ):
@@ -285,7 +310,7 @@ class BaseMeasurementProtocol:
             constant_terms.append(observables[observable_key].constant)
         constant_terms = np.asarray(constant_terms)[:, None] # Make it shape (n_obs, 1)
         coeff_sparse_matrix = csr_matrix((data, (rows, cols)),
-                                            shape = (len(observables), len(global_unique_terms)))
+                                            shape = (len(observables), len(term_index)))
         del rows, cols, data # Save ram
 
         # Reconstruct final output
@@ -380,10 +405,12 @@ class ShotMeasurementProtocol(BaseMeasurementProtocol):
         self,
         n_shots=10_000,
         n_repeats=1,
-        largest_first=True
+        largest_first=True,
+        low_ram=False
     ):
         super().__init__(
             largest_first=largest_first,
+            low_ram=low_ram
         )
 
         if not isinstance(n_shots, int) or n_shots <= 0:
@@ -416,9 +443,11 @@ class MultiShotProtocol(BaseMeasurementProtocol):
         sample_sizes=(1000, 10000, 20000, 50000, 100000),
         n_repeats=10,
         largest_first=True,
+        low_ram=False
     ):
         super().__init__(
             largest_first=largest_first,
+            low_ram=low_ram
         )
 
         if not sample_sizes:
@@ -459,10 +488,12 @@ class BootstrapMeasurementProtocol(BaseMeasurementProtocol):
         sample_sizes=(1000, 10000, 20000, 50000, 100000),
         n_resamples=10,
         total_samples=None,
-        largest_first=True
+        largest_first=True,
+        low_ram=False
     ):
         super().__init__(
             largest_first=largest_first,
+            low_ram=low_ram
         )
 
         if not sample_sizes:
@@ -532,10 +563,12 @@ class HardwareShotsProtocol(MultiShotProtocol):
         sample_sizes=(1000, 10000, 20000, 50000, 100000),
         n_repeats=10,
         largest_first=True,
+        low_ram=False,
         *, expectation_tensor=None,
     ):
         super().__init__(
             largest_first=largest_first,
+            low_ram=low_ram
         )
         
         if not sample_sizes:
