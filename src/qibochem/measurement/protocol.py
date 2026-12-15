@@ -32,6 +32,7 @@ from qibochem.measurement.utils import (
     get_final_state,
     normalise_observables
 )
+from qibochem.measurement.readout import apply_readout_to_tensor, apply_readout_to_expectation
 
 
 @dataclass
@@ -99,10 +100,13 @@ class HardwareExactProtocol(StateVectorProtocol):
     Evaluate exact noisy expectations directly, or read them from a cached tensor
     The cached tensor contains the expectation values for all possible pauli strings
     If the expectation tensor is parsed, then final_state is a tensor not density matrix
+    
+    Note: readout errors only applied uner _term_expectations
     """
 
     noise_model: object
     expectation_tensor: np.ndarray | None = None
+    readout_error: float | None = None 
 
     def _get_final_state(self, circuit):
         # First check that circuit uses density matrix 
@@ -115,15 +119,28 @@ class HardwareExactProtocol(StateVectorProtocol):
                                  f"got {self.expectation_tensor.shape}")
             # Final state is the cached tensor if provided 
             return self.expectation_tensor
+
+        # If there is no expectation tensor provided, then just execute circuit
+        # and return the state 
         noisy_circuit = self.noise_model.apply(circuit)
         return noisy_circuit().state()
 
     def _term_expectation(self, final_state, term):
         # If the expectation tensor is provided, get the expectation by indexing the tensor
         if self.expectation_tensor is not None:
-            return final_state[_bitmasks2position(term, final_state.ndim)]
+            expectation = final_state[_bitmasks2position(term, final_state.ndim)]
         # Without cache, the expectation will be evaluated directly from density matrix
-        return expectation_from_density_matrix(final_state, term)
+        else:
+            expectation =  expectation_from_density_matrix(final_state, term)
+
+        # Apply readout errors if needed
+        if self.readout_error is not None:
+            expectation = apply_readout_to_expectation(
+                expectation, 
+                self.readout_error, 
+                term
+        )
+        return expectation
 
 
 @dataclass
@@ -556,15 +573,20 @@ class HardwareShotsProtocol(MultiShotProtocol):
     To obtain the probability vectors, we perform rotations on the density matrices by using cached
     pauli expectation values. The rationale and calcualtions for these are documented more under
     rotations.py
+
+    For circuit type noise, specify them through qibo's noise model. These are executed
+    before basis rotations are performed using qibo. For readout noise, specify them
+    separately. This is executed after basis rotations, and does not use qibo's model.
     """
     def  __init__(
         self,
         noise_model, # Expects qibo noise model object
+        readout_error: float | None = None, # between 0 and 1 
         sample_sizes=(1000, 10000, 20000, 50000, 100000),
         n_repeats=10,
         largest_first=True,
         low_ram=False,
-        *, expectation_tensor=None,
+        expectation_tensor=None,
     ):
         super().__init__(
             largest_first=largest_first,
@@ -579,6 +601,7 @@ class HardwareShotsProtocol(MultiShotProtocol):
             raise ValueError("n_repeats must be a positive integer.")
 
         self.noise_model = noise_model
+        self.readout_error = readout_error
         self.expectation_tensor = expectation_tensor
         self.sample_sizes = tuple(sample_sizes)
         self.n_repeats = n_repeats
@@ -604,6 +627,9 @@ class HardwareShotsProtocol(MultiShotProtocol):
             raise ValueError(f"Expected a Pauli expectation tensor of shape {(4,) * circuit.nqubits}," +
                              f"got {self.expectation_tensor.shape}")
 
+        # If readout errors present, then apply them to expectation tensor
+        if self.readout_error is not None:
+            tensor = apply_readout_to_tensor(tensor, self.readout_error)
         # Calculate the parity matrix 
         self._parity_matrix = get_parity_matrix(circuit.nqubits)
         return tensor
